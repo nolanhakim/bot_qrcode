@@ -2,6 +2,7 @@ import io
 import logging
 import os
 import re
+import sys
 import time
 import traceback
 
@@ -28,6 +29,7 @@ RATE_WINDOW = 10
 RATE_MAX = 5
 # shortcut: rate limit disimpan di memori, hilang saat restart; pakai Redis/DB jika multi-instance.
 _requests = {}
+log = logging.getLogger(__name__)
 WELCOME_TEXT = (
     "Selamat datang di Bot QR!\n\n"
     "Aku bisa:\n"
@@ -143,6 +145,7 @@ async def rate_check(update, context):
     chat_id = update.effective_chat.id
     if rate_limited(chat_id):
         wait = rate_wait(chat_id)
+        log.warning("chat=%s rate-limited wait=%ss", chat_id, wait)
         await show_menu(context, chat_id, f"Terlalu banyak permintaan. Tunggu {wait} detik lagi.")
         return True
     return False
@@ -173,6 +176,7 @@ def make_qr(url, logo=None):
 async def reply_qr(update, context, url, logo=None):
     chat_id = update.effective_chat.id
     if len(url.encode("utf-8")) > MAX_QR_BYTES:
+        log.warning("chat=%s link terlalu panjang", chat_id)
         await show_menu(context, chat_id, "Link terlalu panjang untuk dibuat QR.", BACK_KEYBOARD)
         return
     try:
@@ -182,11 +186,13 @@ async def reply_qr(update, context, url, logo=None):
     try:
         photo = make_qr(url, logo)
     except Exception:
+        log.exception("chat=%s gagal membuat QR", chat_id)
         await show_menu(context, chat_id, "Gagal membuat QR dari link itu.", BACK_KEYBOARD)
         return
     await clear_menu(context, chat_id)
     caption = url if len(url) <= MAX_CAPTION else None
     message = await update.message.reply_photo(photo=photo, caption=caption, reply_markup=QR_KEYBOARD)
+    log.info("chat=%s qr-created bytes=%s logo=%s", chat_id, len(photo.getvalue()), logo is not None)
     if getattr(message, "message_id", None):
         # shortcut: hanya pesan QR yang dikirim sejak bot hidup; Telegram menolak hapus pesan >48 jam.
         context.user_data.setdefault(QR_IDS, []).append(message.message_id)
@@ -201,6 +207,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     chat_id = query.message.chat_id
+    log.info("chat=%s button=%s", chat_id, query.data)
     if query.data != "unduh" and query.message.message_id != context.user_data.get(MENU_ID):
         try:
             await query.edit_message_reply_markup(reply_markup=None)
@@ -238,9 +245,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
-    with open("bot.log", "a", encoding="utf-8") as log:
-        traceback.print_exception(type(context.error), context.error, context.error.__traceback__, file=log)
     chat = getattr(update, "effective_chat", None)
+    log.exception("handler error chat=%s", getattr(chat, "id", None))
+    with open("bot.log", "a", encoding="utf-8") as log_file:
+        traceback.print_exception(type(context.error), context.error, context.error.__traceback__, file=log_file)
     if chat:
         try:
             await context.bot.send_message(chat.id, "Terjadi kesalahan. Coba kirim link lagi.")
@@ -249,6 +257,8 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def qr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    log.info("chat=%s request=qr-command", chat_id)
     if await rate_check(update, context):
         return
     args = " ".join(context.args)
@@ -261,6 +271,7 @@ async def qr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    log.info("chat=%s request=text", update.effective_chat.id)
     if await rate_check(update, context):
         return
     raw = update.message.text or ""
@@ -273,6 +284,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    log.info("chat=%s request=photo", update.effective_chat.id)
     if await rate_check(update, context):
         return
     caption = update.message.caption or ""
@@ -291,6 +303,11 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
     load_dotenv()
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -304,6 +321,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message))
     app.add_error_handler(on_error)
     logging.getLogger("telegram.ext").setLevel(logging.CRITICAL)  # pesan error ditampilkan sendiri di bawah
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # jangan cetak URL API yang memuat token
     try:
         app.run_polling()
     except InvalidToken:
