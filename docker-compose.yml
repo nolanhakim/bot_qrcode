@@ -1,0 +1,7 @@
+services:
+  telegram-qr-bot:
+    build: .
+    image: telegram-qr-bot
+    container_name: telegram-qr-bot
+    restart: unless-stopped
+    env_file: .env
